@@ -70,6 +70,15 @@ const DEFAULTS: Record<string, string> = {
   mcp__visualize__read_me: 'setup notes for inline widgets, read before show_widget',
   mcp__visualize__show_widget: 'inline SVG or HTML widgets',
   mcp__ccd_session__read_widget_context: 'read the state of an inline widget',
+  // The desktop app's artifacts server. The app-tools rule hides these too, but only a listed name
+  // is in the prompt line from the first request: the line can be written before any tool is described.
+  'mcp__claude-artifacts__guide': 'rules for writing and publishing an artifact page; read before the first publish',
+  'mcp__claude-artifacts__publish_version': 'publish an HTML page as a new artifact or a new version of one',
+  'mcp__claude-artifacts__publish_files': 'publish an artifact from files on disk',
+  'mcp__claude-artifacts__edit_version': 'change an artifact by replacing text in its page',
+  'mcp__claude-artifacts__read_artifact': "read an artifact's HTML",
+  'mcp__claude-artifacts__get_artifact': "an artifact's version, title and sharing, without its HTML",
+  'mcp__claude-artifacts__list_artifacts': 'list the artifacts you can open',
 }
 
 // Hints for tools a person may choose to defer. Any other deferred tool gets the first sentence
@@ -81,14 +90,6 @@ const HINTS: Record<string, string> = {
   ReadNotifications:
     "read queued notices (pull-request activity, scheduled triggers, other sessions' messages) when a system notice says some are pending",
   ListAgents: 'list the subagents, teammates and other sessions you can message with SendMessage',
-  // The desktop app's artifacts server, hidden by the app-tools rule: its own first sentences run long.
-  'mcp__claude-artifacts__guide': 'rules for writing and publishing an artifact page; read before the first publish',
-  'mcp__claude-artifacts__publish_version': 'publish an HTML page as a new artifact or a new version of one',
-  'mcp__claude-artifacts__publish_files': 'publish an artifact from files on disk',
-  'mcp__claude-artifacts__edit_version': 'change an artifact by replacing text in its page',
-  'mcp__claude-artifacts__read_artifact': "read an artifact's HTML",
-  'mcp__claude-artifacts__get_artifact': "an artifact's version, title and sharing, without its HTML",
-  'mcp__claude-artifacts__list_artifacts': 'list the artifacts you can open',
 }
 
 const PANE = 'defer-tools-savings'

@@ -42,11 +42,11 @@ Measured on macOS with Claude Code 2.1.318 (CLI) and the Claude desktop app 5.12
 Default list:
 
 - Built-in: `Artifact`, `Workflow`, `ScheduleWakeup`, `ReportFindings`
-- Desktop app: `SearchPlugins`, `SuggestPluginInstall`, `SuggestSkills`, `mcp__visualize__read_me`, `mcp__visualize__show_widget`, `mcp__ccd_session__read_widget_context`
+- Desktop app: `SearchPlugins`, `SuggestPluginInstall`, `SuggestSkills`, `mcp__visualize__read_me`, `mcp__visualize__show_widget`, `mcp__ccd_session__read_widget_context`, and the artifacts server's `mcp__claude-artifacts__guide`, `publish_version`, `publish_files`, `edit_version`, `read_artifact`, `get_artifact` and `list_artifacts`
 
 A name the session does not offer is ignored, and a tool removed by a deny rule is not named in the line.
 
-App-tools rule: any other MCP tool that the desktop app or a claude.ai connector puts in front is hidden too, so a server the app adds later needs no list edit. Such a server is one whose connection is in-process (`sdk`) or the claude.ai proxy, or one at `https://api.anthropic.com`; the desktop app's own servers and the claude.ai connectors are of this kind. Tools of a server you configure yourself, tools Claude Code already hides, the desktop app's turn tools `mcp__ccd_turn__*` (its task list, asked for with the first tool call of every turn, and the end-of-turn tool it adds as a turn ends) and `keepInFront` are left alone. Turn the rule off with `deferAppTools`.
+App-tools rule: any other MCP tool that the desktop app or a claude.ai connector puts in front is hidden too, so a server the app adds later needs no list edit. Such a server is one whose connection is in-process (`sdk`) or the claude.ai proxy, or one at `https://api.anthropic.com`; the desktop app's own servers and the claude.ai connectors are of this kind. Tools of a server you configure yourself, tools Claude Code already hides, the desktop app's turn tools `mcp__ccd_turn__*` (its task list, asked for with the first tool call of every turn, and the end-of-turn tool it adds as a turn ends) and `keepInFront` are left alone. Turn the rule off with `deferAppTools`. A tool hidden only by the rule can be missing from the plugin's line, which can be written before any tool is described. In desktop sessions Claude Code's own list of hidden tools named such a tool from the second request (seen for the end-of-turn tool). So the rule keeps new app tools out of the prompt, and a server the app adds is still worth a place in the default list, where its names are in the line from the first request.
 
 Since 0.6.0 the mod also shortens the computer-use instructions that the desktop app sends with every request (see "Shorten the computer-use instructions" below).
 

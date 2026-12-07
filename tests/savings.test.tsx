@@ -280,3 +280,22 @@ test('with deferAppTools off, only the lists decide', { options: { deferAppTools
   expect((await sdk('mcp__x__new_tool')).isDeferred).toBeUndefined()
   expect((await sdk('mcp__visualize__show_widget')).isDeferred).toBe(true)
 })
+
+// In a desktop session the line was written before any tool was described: the artifacts tools,
+// hidden by the rule alone, were named nowhere at the first request.
+test('the line names the artifacts tools when it is written before any tool is described', async ($, on) => {
+  on('ui.status', () => ({ value: undefined }))
+  on('prompt.compose', () => ({ sections: [] }))
+  on('tool.list', () => ({ value: [] }))
+  const composed = await $.prompt.compose({
+    model: 'm',
+    promptModel: 'm',
+    surfaces: ['desktop'],
+    tools: ['mcp__claude-artifacts__publish_version', 'mcp__claude-artifacts__list_artifacts', 'Bash'],
+    outputStyle: null,
+    traits: [],
+  })
+  const text = composed.sections.find(s => s.id === 'defer-tools:note')?.text ?? ''
+  expect(text).toContain('mcp__claude-artifacts__publish_version (publish an HTML page as a new artifact or a new version of one)')
+  expect(text).toContain('mcp__claude-artifacts__list_artifacts (list the artifacts you can open)')
+})
