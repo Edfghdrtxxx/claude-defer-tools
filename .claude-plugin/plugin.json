@@ -1,7 +1,7 @@
 {
   "name": "defer-tools",
-  "version": "0.5.0",
-  "description": "Lists rarely used built-in and host tools behind ToolSearch, so their schemas load only when a session asks for them, shows the tokens that saves, and lets you choose which tools to hide and what the display shows, with a plain line on what each tool is for.",
+  "version": "0.6.0",
+  "description": "Lists rarely used built-in and host tools behind ToolSearch, so their schemas load only when a session asks for them, shows the tokens that saves, lets you choose which tools to hide and what the display shows, with a plain line on what each tool is for, and shortens the computer-use instructions, which the model can load in full with a tool.",
   "author": {
     "name": "Edfghdrtxxx",
     "url": "https://github.com/Edfghdrtxxx"
@@ -17,13 +17,25 @@
     "keepInFront": {
       "type": "string",
       "title": "Keep in front",
-      "description": "Comma-separated tool names from the default list to leave in the prompt, e.g. Workflow.",
+      "description": "Comma-separated tool names from the default list, or tools the app-tools rule would hide, to leave in the prompt, e.g. Workflow.",
       "default": ""
+    },
+    "deferAppTools": {
+      "type": "boolean",
+      "title": "Hide the app's own tools",
+      "description": "Hide every MCP tool that the desktop app or a claude.ai connector puts in front, so a server the app adds later needs no list edit. Tools of servers you configure yourself are not touched.",
+      "default": true
     },
     "statusLine": {
       "type": "boolean",
       "title": "Show savings in the status line",
       "description": "Show a line under the prompt with the tokens defer-tools saves per request.",
+      "default": true
+    },
+    "condenseComputerUse": {
+      "type": "boolean",
+      "title": "Shorten the computer-use instructions",
+      "description": "Send a short version of the computer-use server's instructions that tells the model to load the full text with a tool before a computer-use call, unless it is in the conversation.",
       "default": true
     }
   },

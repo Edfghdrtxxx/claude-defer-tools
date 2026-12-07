@@ -213,3 +213,70 @@ test(
     expect(text).not.toContain('Bash')
   },
 )
+
+// The desktop app added its artifacts server: 7 tools in front, 34 behind ToolSearch, on no list.
+test('a server the app adds later is hidden with no list edit; the rest stays as it was', async ($, on) => {
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.describe', (_, e) => ({ description: e.description }))
+  on('prompt.compose', () => ({ sections: [] }))
+  on('tool.list', () => ({ value: [] }))
+  const user = (server: string) => ({ plugin: `mcp:${server}`, tier: 'user' as const })
+  const ARTIFACTS = { type: 'http' as const, origin: 'https://api.anthropic.com' }
+  const SDK = { type: 'sdk' as const }
+  const describe = (tool: string, mcpServer: object | undefined, isDeferred?: true) =>
+    $.tool.describe({
+      tool,
+      description: `${tool} does one thing. More words.`,
+      provider: mcpServer ? user(tool.split('__')[1] ?? '') : ENGINE,
+      ...(mcpServer ? { mcpServer: mcpServer as never } : {}),
+      ...(isDeferred ? { isDeferred } : {}),
+    })
+
+  // The app's new server: its in-front tools are hidden, its deferred ones stay with Claude Code.
+  expect((await describe('mcp__claude-artifacts__publish_version', ARTIFACTS)).isDeferred).toBe(true)
+  expect((await describe('mcp__claude-artifacts__db_query', ARTIFACTS, true)).isDeferred).not.toBe(false)
+  // The app's turn tools (the task list, and the end-of-turn tool it adds as a turn ends) stay in front.
+  expect((await describe('mcp__ccd_turn__update_plan', SDK)).isDeferred).toBeUndefined()
+  expect((await describe('mcp__ccd_turn__wrap_up', SDK)).isDeferred).toBeUndefined()
+  // A server the person configured, and a built-in, are left alone.
+  expect((await describe('mcp__mine__run', { type: 'stdio' })).isDeferred).toBeUndefined()
+  expect((await describe('mcp__corp__ask', { type: 'http', origin: 'https://mcp.example.com' })).isDeferred).toBeUndefined()
+  expect((await describe('Bash', undefined)).isDeferred).toBeUndefined()
+
+  // The prompt line names the hidden tool with its hand-written hint, and none of the others.
+  const composed = await $.prompt.compose({
+    model: 'm',
+    promptModel: 'm',
+    surfaces: ['desktop'],
+    tools: [
+      'mcp__claude-artifacts__publish_version',
+      'mcp__claude-artifacts__db_query',
+      'mcp__ccd_turn__update_plan',
+      'mcp__mine__run',
+      'Bash',
+    ],
+    outputStyle: null,
+    traits: [],
+  })
+  const text = composed.sections.find(s => s.id === 'defer-tools:note')?.text ?? ''
+  expect(text).toContain('mcp__claude-artifacts__publish_version (publish an HTML page as a new artifact or a new version of one)')
+  for (const other of ['db_query', 'update_plan', 'mcp__mine__run', 'Bash']) expect(text).not.toContain(other)
+})
+
+test('keepInFront and the deferAppTools option leave app tools in front', { options: { keepInFront: 'mcp__visualize__extra', deferAppTools: true } }, async ($, on) => {
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.describe', (_, e) => ({ description: e.description }))
+  const sdk = (tool: string) =>
+    $.tool.describe({ tool, description: 'd', provider: { plugin: 'mcp:visualize', tier: 'user' }, mcpServer: { type: 'sdk' } as never })
+  expect((await sdk('mcp__visualize__extra')).isDeferred).toBeUndefined()
+  expect((await sdk('mcp__visualize__other')).isDeferred).toBe(true)
+})
+
+test('with deferAppTools off, only the lists decide', { options: { deferAppTools: false } }, async ($, on) => {
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.describe', (_, e) => ({ description: e.description }))
+  const sdk = (tool: string) =>
+    $.tool.describe({ tool, description: 'd', provider: { plugin: 'mcp:x', tier: 'user' }, mcpServer: { type: 'sdk' } as never })
+  expect((await sdk('mcp__x__new_tool')).isDeferred).toBeUndefined()
+  expect((await sdk('mcp__visualize__show_widget')).isDeferred).toBe(true)
+})

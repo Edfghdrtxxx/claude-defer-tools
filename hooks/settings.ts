@@ -2,7 +2,8 @@
 // Kept in a small JSON file (see the README), read when a session starts and when the
 // settings view opens, so a hand edit counts too.
 
-import type { DeferToolsChart, DeferToolsPlacement, DeferToolsSettings, DeferToolsStatusMode } from '../types'
+import type { DeferToolsBlock, DeferToolsChart, DeferToolsPlacement, DeferToolsSettings, DeferToolsStatusMode } from '../types'
+import { BLOCKS, isBlock } from './condense'
 
 export type Placement = DeferToolsPlacement
 export type ChartId = DeferToolsChart
@@ -21,11 +22,14 @@ export const CHART_NAMES: Record<ChartId, string> = {
 
 export const STATUS_MODES: readonly StatusMode[] = ['full', 'number', 'off']
 
-export const defaultSettings = (statusLineOption = true): Settings => ({
+export const DEFAULT_CONDENSE: Record<DeferToolsBlock, boolean> = { 'computer-use': true }
+
+export const defaultSettings = (statusLineOption = true, condense = DEFAULT_CONDENSE): Settings => ({
   tools: {},
   charts: [...CHARTS],
   animate: true,
   statusLine: statusLineOption ? 'full' : 'off',
+  condense: { ...condense },
 })
 
 const isChart = (v: unknown): v is ChartId => typeof v === 'string' && (CHARTS as readonly string[]).includes(v)
@@ -37,7 +41,7 @@ const isStatus = (v: unknown): v is StatusMode => typeof v === 'string' && (STAT
  */
 export const parseSettings = (raw: unknown, base: Settings): { settings: Settings; problems: string[] } => {
   const problems: string[] = []
-  const settings: Settings = { ...base, tools: { ...base.tools }, charts: [...base.charts] }
+  const settings: Settings = { ...base, tools: { ...base.tools }, charts: [...base.charts], condense: { ...base.condense } }
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     if (raw !== undefined) problems.push('the file is not a JSON object')
     return { settings, problems }
@@ -70,12 +74,53 @@ export const parseSettings = (raw: unknown, base: Settings): { settings: Setting
     if (isStatus(o.statusLine)) settings.statusLine = o.statusLine
     else problems.push('statusLine: use "full", "number" or "off"')
   }
+  if (o.condense !== undefined) {
+    if (o.condense !== null && typeof o.condense === 'object' && !Array.isArray(o.condense)) {
+      for (const [name, value] of Object.entries(o.condense as Record<string, unknown>)) {
+        if (!isBlock(name)) problems.push(`condense: unknown block ${JSON.stringify(name)}`)
+        else if (typeof value === 'boolean') settings.condense[name] = value
+        else problems.push(`condense.${name}: use true or false`)
+      }
+    } else problems.push('condense: use an object, like {"computer-use": true}')
+  }
   return { settings, problems }
 }
 
 /** The file's text: every field written out, so it is easy to edit by hand. */
 export const settingsText = (s: Settings): string =>
-  `${JSON.stringify({ tools: s.tools, charts: s.charts, animate: s.animate, statusLine: s.statusLine }, null, 2)}\n`
+  `${JSON.stringify({ tools: s.tools, charts: s.charts, animate: s.animate, statusLine: s.statusLine, condense: s.condense }, null, 2)}\n`
+
+// The servers whose tools the rule below never hides: the desktop app's turn tools (its task list,
+// asked for with the first tool call of every turn, and the end-of-turn tool it adds as a turn ends),
+// where a ToolSearch step would cost a request each turn.
+export const NEVER_BY_RULE = ['mcp__ccd_turn__'] as const
+
+/**
+ * The host app's own MCP servers and the claude.ai connectors it relays: an in-process (`sdk`)
+ * or claude.ai proxy connection, or a server at api.anthropic.com. A server the person
+ * configured (a command, or a URL of their own) is not one.
+ */
+export const isAppServer = (server: { type?: string; origin?: string } | undefined): boolean =>
+  server !== undefined &&
+  (server.type === 'sdk' || server.type === 'claudeai-proxy' || server.origin === 'https://api.anthropic.com')
+
+/**
+ * The rule that keeps the default list current: an MCP tool from the app or claude.ai that
+ * Claude Code puts in front is hidden like a listed one, so a server the app adds later needs
+ * no edit. A tool Claude Code already hides is left to Claude Code (`engineDeferred`), and
+ * `keepInFront` wins.
+ */
+export const matchesAppRule = (
+  tool: string,
+  server: { type?: string; origin?: string } | undefined,
+  engineDeferred: boolean,
+  keep: ReadonlySet<string>,
+): boolean =>
+  tool.startsWith('mcp__') &&
+  !engineDeferred &&
+  isAppServer(server) &&
+  !keep.has(tool) &&
+  !NEVER_BY_RULE.some(prefix => tool.startsWith(prefix))
 
 /**
  * Where a tool goes: the person's choice, else the default list, else wherever Claude Code put it.
@@ -172,6 +217,15 @@ export const applyCommand = (s: Settings, args: string): { settings?: Settings; 
       if (!isStatus(arg)) break
       return { settings: { ...s, statusLine: arg }, text: `Status line: ${arg}.` }
     }
+    case 'condense':
+    case 'shorten': {
+      const [block, state] = rest
+      if (!isBlock(block) || (state !== 'on' && state !== 'off')) break
+      return {
+        settings: { ...s, condense: { ...s.condense, [block]: state === 'on' } },
+        text: `Shortening the ${block} instructions: ${state}, from the next new session, or earlier if the plugin is reloaded.`,
+      }
+    }
   }
   return {
     text: [
@@ -182,7 +236,8 @@ export const applyCommand = (s: Settings, args: string): { settings?: Settings; 
       `  charts <list>           charts to show, in order: ${CHARTS.join(', ')}`,
       '  animate on|off',
       '  status full|number|off',
-      'Tool changes apply from the next /clear or new session.',
+      `  condense ${BLOCKS.join('|')} on|off   shorten the computer-use instructions`,
+      'Tool changes apply from the next /clear or new session; condense from the next new session, or earlier if the plugin is reloaded.',
     ].join('\n'),
   }
 }

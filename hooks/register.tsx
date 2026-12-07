@@ -1,7 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { DeferToolsCatalogTool, DeferToolsSavings, DeferToolsSettings } from '../types'
+import type {
+  DeferToolsBlock,
+  DeferToolsBlockState,
+  DeferToolsCatalogTool,
+  DeferToolsInstructions,
+  DeferToolsSavings,
+  DeferToolsSettings,
+} from '../types'
 import {
   emptySavings,
   reportLines,
@@ -24,6 +31,7 @@ import {
   defaultSettings,
   moveChartUp,
   parseSettings,
+  matchesAppRule,
   placementOf,
   resetTool,
   settingsText,
@@ -32,6 +40,18 @@ import {
 } from './settings'
 import type { ChartId } from './settings'
 import { aboutTool, firstSentence, placementWords, toolOfFocus } from './about'
+import {
+  BLOCKS,
+  BLOCK_NAMES,
+  TOOL,
+  TOOL_DESCRIPTION,
+  TOOL_NAME,
+  blockLine,
+  isBlock,
+  shortenComputerUse,
+  unseenBlock,
+  wholeBecause,
+} from './condense'
 import { FRAMES, FRAME_MS, barRaster, bigNumber, ease, pct, sourceTag, svgPanel, svgSize, T, visualOf, chartName } from './visual'
 
 // Tools whose full schema is sent with every request although most sessions never call them.
@@ -61,6 +81,14 @@ const HINTS: Record<string, string> = {
   ReadNotifications:
     "read queued notices (pull-request activity, scheduled triggers, other sessions' messages) when a system notice says some are pending",
   ListAgents: 'list the subagents, teammates and other sessions you can message with SendMessage',
+  // The desktop app's artifacts server, hidden by the app-tools rule: its own first sentences run long.
+  'mcp__claude-artifacts__guide': 'rules for writing and publishing an artifact page; read before the first publish',
+  'mcp__claude-artifacts__publish_version': 'publish an HTML page as a new artifact or a new version of one',
+  'mcp__claude-artifacts__publish_files': 'publish an artifact from files on disk',
+  'mcp__claude-artifacts__edit_version': 'change an artifact by replacing text in its page',
+  'mcp__claude-artifacts__read_artifact': "read an artifact's HTML",
+  'mcp__claude-artifacts__get_artifact': "an artifact's version, title and sharing, without its HTML",
+  'mcp__claude-artifacts__list_artifacts': 'list the artifacts you can open',
 }
 
 const PANE = 'defer-tools-savings'
@@ -74,21 +102,55 @@ const SETTINGS_STORE_KEY = 'settings-v1'
 const savings = atom({ plugin: 'defer-tools', key: 'savings' } as const, emptySavings(), { shape: 'savings-1' })
 const frame = atom({ plugin: 'defer-tools', key: 'frame' } as const, FRAMES)
 const playedAt = atom({ plugin: 'defer-tools', key: 'playedAt' } as const, 0)
-const settingsAtom = atom({ plugin: 'defer-tools', key: 'settings' } as const, defaultSettings(), { shape: 'settings-1' })
+const settingsAtom = atom({ plugin: 'defer-tools', key: 'settings' } as const, defaultSettings(), { shape: 'settings-3' })
 const catalog = atom({ plugin: 'defer-tools', key: 'catalog' } as const, [] as DeferToolsCatalogTool[], {
-  shape: 'catalog-2',
+  shape: 'catalog-3',
 })
 const view = atom({ plugin: 'defer-tools', key: 'view' } as const, 'charts' as 'charts' | 'settings')
 const focusedTool = atom({ plugin: 'defer-tools', key: 'focusedTool' } as const, '')
 const explain = atom({ plugin: 'defer-tools', key: 'explain' } as const, false)
+const emptyInstructions = (): DeferToolsInstructions => ({
+  tool: null,
+  isOn: { 'computer-use': false },
+  blocks: { 'computer-use': unseenBlock() },
+  texts: {},
+  firsts: {},
+})
+const instructions = atom({ plugin: 'defer-tools', key: 'instructions' } as const, emptyInstructions(), {
+  shape: 'instructions-4',
+})
+
+// The computer-use hook decides and stores one attachment at a time, in the order they arrive: the
+// engine can ask about several attachments at once (on a resume, after a reload).
+let queue: Promise<void> = Promise.resolve()
+// Counts the conversations of this process: /clear and resume start a new one. An attachment that
+// arrived in an earlier conversation stores nothing, so the reset never waits for the queue.
+let conversation = 0
+
+/** A place in that queue: `before` settles when every earlier place is done; call `done` when finished. */
+function takePlace(): { before: Promise<void>; done: () => void } {
+  const before = queue
+  let done = () => {}
+  const mine = new Promise<void>(r => (done = r))
+  queue = before.then(() => mine)
+  return { before, done }
+}
+
+/** The full-text tool's answer when it has no copy to return. */
+const MISSING = (key: unknown): string =>
+  `defer-tools has no full text for ${JSON.stringify(key ?? null)} in this session, so the full instructions are ` +
+  'unavailable. Ask the user before you act in that area.'
 
 const names = (value: unknown): string[] =>
   typeof value === 'string' ? value.split(',').map(s => s.trim()).filter(Boolean) : []
 
 // Read once per process from the options; the settings file decides over them.
 let baseSettings: DeferToolsSettings = defaultSettings()
-// The default list after the keepInFront and alsoDefer options.
+// The default list after the keepInFront and alsoDefer options, and the tools the app-tools rule added.
 let defaults = new Set<string>()
+// The keepInFront option, and whether the deferAppTools option lets the app-tools rule run.
+let keep = new Set<string>()
+let appRule = true
 // What the settings file said and whether it could be read, for the settings view.
 let settingsPath: string | undefined
 let settingsProblems: string[] = []
@@ -209,6 +271,69 @@ async function readTotals($: EngineInterface): Promise<Totals | undefined> {
   }
 }
 
+/** Records what a hook saw of a block and keeps that copy for the full-text tool. */
+async function noteBlock(
+  $: EngineInterface,
+  key: DeferToolsBlock,
+  original: string,
+  shortened: string | null,
+  whole: DeferToolsBlockState['whole'],
+): Promise<void> {
+  await update($, instructions, x => {
+    const b = x.blocks[key]
+    const seen: DeferToolsBlockState = {
+      seen: true,
+      original: original.length,
+      shortened: shortened === null ? null : shortened.length,
+      ...(shortened === null && { whole }),
+      // The same copy again leaves the full text the model read where it was.
+      ...(b.loaded && shortened !== null && x.texts[key] === original && { loaded: true }),
+    }
+    return {
+      ...x,
+      blocks: { ...x.blocks, [key]: seen },
+      texts: { ...x.texts, [key]: original },
+      firsts: x.firsts[key] === undefined ? { ...x.firsts, [key]: original } : x.firsts,
+    }
+  })
+}
+
+/**
+ * A new conversation, or another one resumed: the copies kept belong to the conversation that ended,
+ * and the engine asks about the new conversation's attachments again.
+ */
+async function forgetConversation($: EngineInterface): Promise<void> {
+  await update($, instructions, x => ({ ...emptyInstructions(), tool: x.tool, isOn: x.isOn }))
+}
+
+/**
+ * A summarised conversation: no full text read earlier is in it now, and the engine announces the
+ * computer-use instructions again, so the copy it announces next is compared afresh.
+ */
+async function forgetSummarised($: EngineInterface): Promise<void> {
+  await update($, instructions, x => ({
+    ...x,
+    blocks: Object.fromEntries(
+      Object.entries(x.blocks).map(([k, b]) => [k, { ...b, loaded: false }]),
+    ) as DeferToolsInstructions['blocks'],
+    firsts: {},
+  }))
+}
+
+/** The report's lines with the instructions' state under a heading of its own. */
+const withInstructions = (lines: string[], blocks: string[]): string[] =>
+  blocks.length === 0 ? lines : [...lines, '', 'Instructions', ...blocks.map(l => `  ${l}`)]
+
+/** One line per instruction block, for the settings and the savings report. */
+async function instructionLines($: EngineInterface, condense: DeferToolsSettings['condense']): Promise<string[]> {
+  try {
+    const x = await read($, instructions)
+    return BLOCKS.map(k => blockLine(k, x.blocks[k], condense[k]))
+  } catch {
+    return []
+  }
+}
+
 // ----------------------------------------------------------------------------------------------
 // Settings: a JSON file in the home folder's .claude directory
 
@@ -286,15 +411,18 @@ function savingsRows(rows: DeferToolsCatalogTool[], s: DeferToolsSettings): Defe
 // ----------------------------------------------------------------------------------------------
 
 export const register: Register = (on, options) => {
-  const keep = new Set(names(options.keepInFront))
+  keep = new Set(names(options.keepInFront))
+  appRule = options.deferAppTools !== false
   defaults = new Set([...Object.keys(DEFAULTS), ...names(options.alsoDefer)].filter(t => !keep.has(t)))
-  baseSettings = defaultSettings(options.statusLine !== false)
+  baseSettings = defaultSettings(options.statusLine !== false, { 'computer-use': options.condenseComputerUse !== false })
   settingsLoaded = undefined
 
   // Every tool: recorded for the picker, and placed where the person or the default list says.
   on('tool.describe', async ($, e, next) => {
     const result = await next(e)
     const engineDeferred = e.isDeferred === true
+    const byRule = appRule && matchesAppRule(e.tool, e.mcpServer, engineDeferred, keep)
+    if (byRule) defaults.add(e.tool)
     let s: DeferToolsSettings
     try {
       s = await settingsNow($)
@@ -317,6 +445,7 @@ export const register: Register = (on, options) => {
             isMcp: row.isMcp,
             engineDeferred,
             appliedDeferred: isDeferred,
+            byRule,
             about: aboutTool(e.tool, e.description),
           },
         ])
@@ -370,6 +499,63 @@ export const register: Register = (on, options) => {
     }
     return { ...result, sections: [...result.sections, { id: 'defer-tools:note', text, scope: 'session' as const }] }
   }).catch(($, e, next) => next(e))
+
+  // The computer-use server's instructions arrive in this attachment, beside any other server's.
+  // Subagents get them whole: the full-text tool is not known to reach them.
+  on('prompt.attachment', { type: 'mcp_instructions_delta' }, async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    // A place in the queue, taken before any wait so that it follows the order of arrival.
+    const { before, done } = takePlace()
+    const arrivedIn = conversation
+    let result: Awaited<ReturnType<typeof next>> | undefined
+    try {
+      result = await next(e)
+      if (result.text === null) return result
+      // An abandoned dispatch stops waiting, and keeps nothing: the model receives none of its answer.
+      const stopped = new Promise<void>(r => next.signal.addEventListener('abort', () => r(), { once: true }))
+      if (!next.signal.aborted) await Promise.race([before, stopped])
+      if (next.signal.aborted || conversation !== arrivedIn) return result
+      const x = await read($, instructions)
+      const shortened = shortenComputerUse(result.text, x.tool ?? TOOL)
+      if (shortened === undefined) return result
+      const first = x.firsts['computer-use']
+      // A copy that differs from the conversation's first copy, announced again during it, goes whole:
+      // the short version the model read earlier points to a full text that has changed. Compared with
+      // the first copy, the first copy itself is shortened again when the engine asks about it again
+      // (after a reload). The setting is the one read when the session started, or when the plugin was
+      // last reloaded.
+      const whole =
+        wholeBecause(x.isOn['computer-use'], x.tool !== null, shortened.short.length < shortened.original.length) ??
+        (first !== undefined && first !== shortened.original ? 'changed' : undefined)
+      const isShortened = whole === undefined
+      if (next.signal.aborted || conversation !== arrivedIn) return result
+      await noteBlock($, 'computer-use', shortened.original, isShortened ? shortened.short : null, whole)
+      return isShortened ? { text: shortened.text } : result
+    } catch (err) {
+      // A lower hook's answer stands; without one, the hook's own .catch asks the chain again.
+      if (result !== undefined) return result
+      throw err
+    } finally {
+      done()
+    }
+  }).catch(($, e, next) => next(e))
+
+  // The full-text tool, answered here ahead of the permission check: it only returns text the
+  // session already had. The name is written out so the hook's matcher reads it as is (TOOL).
+  on('tool.call', { tool: 'mcp__defer-tools__full_instructions' }, async ($, e) => {
+    const key = (e as { key?: unknown }).key
+    const x = await read($, instructions)
+    const text = isBlock(key) && Object.hasOwn(x.texts, key) ? x.texts[key] : undefined
+    if (!isBlock(key) || text === undefined) return { result: MISSING(key) }
+    // Shown as loaded only for the main conversation, the one whose requests the display counts, and
+    // only while it holds the short version: otherwise nothing was saved to lose.
+    await update($, instructions, y =>
+      e.agentId === undefined && y.blocks[key].shortened !== null
+        ? { ...y, blocks: { ...y.blocks, [key]: { ...y.blocks[key], loaded: true } } }
+        : y,
+    ).catch(() => undefined)
+    return { result: text }
+  }).catch(() => ({ deny: MISSING(undefined) }))
 
   // Each ToolSearch call of the main conversation: a hop that loaded the mod's tools, an empty search,
   // or a search for tools Claude Code defers by itself.
@@ -444,20 +630,61 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: SETTINGS_COMMAND,
       description: 'Choose which tools defer-tools hides behind ToolSearch, and what its display shows',
-      argumentHint: '[defer|keep|default <tool>] [charts <list>] [animate on|off] [status full|number|off]',
+      argumentHint:
+        '[defer|keep|default <tool>] [charts <list>] [animate on|off] [status full|number|off] [condense computer-use on|off]',
     })
+    let s = baseSettings
     try {
       // Read the file afresh: a hand edit since the last session counts.
       settingsLoaded = loadSettings($)
-      await settingsLoaded
+      s = await settingsLoaded
     } catch {
       // The defaults stand.
     }
-    return next(e)
+    try {
+      // A reload starts the default list over; the tools the app-tools rule added stay in it.
+      if (appRule) for (const t of await read($, catalog)) if (t.byRule && !keep.has(t.name)) defaults.add(t.name)
+    } catch {
+      // Best effort: the next description adds them again.
+    }
+    // The session binds at its start: register after core's own start has run.
+    const started = await next(e)
+    // The tool that returns a shortened block's full text. A block is shortened only once that tool
+    // is in the session's tools under the name the short versions give. Registered whether or not
+    // computer-use tools are listed yet: MCP servers can join after the session starts.
+    let tool: string | null = null
+    if (BLOCKS.some(k => s.condense[k])) {
+      try {
+        const registered = await $.tool.register({
+          name: TOOL_NAME,
+          description: TOOL_DESCRIPTION,
+          inputSchema: {
+            type: 'object',
+            properties: { key: { type: 'string', enum: [...BLOCKS], description: 'Which block: ' + BLOCKS.join(' or ') } },
+            required: ['key'],
+          },
+          isDeferred: true,
+        })
+        // The name comes back even when a deny rule withholds the tool or registering timed out:
+        // the session's tool list says whether the model can call it.
+        const listed = registered.tool === TOOL && (await $.tool.list()).some(t => t.name === TOOL)
+        tool = listed ? TOOL : null
+      } catch {
+        // The block is sent whole.
+      }
+    }
+    await update($, instructions, x => ({ ...x, tool, isOn: { ...s.condense } })).catch(() => undefined)
+    return started
   })
 
   // A /clear starts a new conversation: the counts start over, and tool changes take effect.
   on('session.end', async ($, e, next) => {
+    // The computer-use copies kept belong to the conversation that ends, after a /clear and when
+    // another conversation is resumed in this process.
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      conversation++
+      await forgetConversation($).catch(() => undefined)
+    }
     if (e.reason === 'clear') {
       hasEngineEstimates = false
       try {
@@ -473,6 +700,16 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // A summary of the main conversation drops the full text the model read: the display counts the
+  // saving again, and the next copy announced is the first of the summarised conversation. A
+  // precompute installs nothing, and a skipped compaction leaves the conversation as it is.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined)
+      await forgetSummarised($).catch(() => undefined)
+    return result
+  }).catch(($, e, next) => next(e))
+
   on('command.run', { command: COMMAND }, async $ => {
     await update($, view, () => 'charts' as const)
     redraw($)
@@ -482,7 +719,7 @@ export const register: Register = (on, options) => {
       return { text: 'Opened the defer-tools savings pane.' }
     }
     // No surface draws a pane here: answer with the report itself.
-    return { text: reportLines(await read($, savings), await readTotals($)).join('\n') }
+    return { text: withInstructions(reportLines(await read($, savings), await readTotals($)), await instructionLines($, (await settingsNow($)).condense)).join('\n') }
   })
 
   on('command.run', { command: SETTINGS_COMMAND }, async ($, e) => {
@@ -498,7 +735,7 @@ export const register: Register = (on, options) => {
     // With the keys, Tab and the arrows walk the rows and each row says what its tool does.
     const opened = await $.ui.open({ id: PANE, title: 'defer-tools settings', focus: true })
     if (opened.isPlaced) return { text: 'Opened the defer-tools settings.' }
-    return { text: settingsReport(s, await read($, catalog)) }
+    return { text: settingsReport(s, await read($, catalog), await instructionLines($, s.condense)) }
   })
 
   // The terminal has no pointer to hover with: the row under the keyboard focus explains its tool.
@@ -517,6 +754,7 @@ export const register: Register = (on, options) => {
       // Under the name column: the button's width and the gap before the name.
       const ABOUT_INDENT = e.surface === 'terminal' ? 11 : 12
       const focused = await read($, focusedTool)
+      const blockLines = await instructionLines($, s.condense)
       const pending = rows.filter(t => placementOf(t.name, s, defaults, t.engineDeferred).isDeferred !== t.appliedDeferred)
       const nextSaved = rows.reduce((sum, t) => {
         const isDeferred = placementOf(t.name, s, defaults, t.engineDeferred).isDeferred
@@ -589,6 +827,31 @@ export const register: Register = (on, options) => {
               </Box>
             )
           })}
+          <Text> </Text>
+          <Text bold>INSTRUCTIONS</Text>
+          <Text dimColor>
+            The short computer-use instructions tell the model to load the full text with a tool before a computer-use call,
+            unless it is in the conversation. Changes apply from the next new session, or earlier if the plugin is
+            reloaded.
+          </Text>
+          {BLOCKS.map((k: DeferToolsBlock, i) => (
+            <Box key={`block:${k}`} flexDirection="column">
+              <Box flexDirection="row">
+                <Button
+                  key={`condense:${k}`}
+                  label={s.condense[k] ? 'Shorten' : 'Whole'}
+                  variant={s.condense[k] ? 'primary' : undefined}
+                  onPress={() => editSettings($, x => ({ ...x, condense: { ...x.condense, [k]: !x.condense[k] } })).catch(() => undefined)}
+                />
+                <Box width={NAME} marginLeft={1}>
+                  <Text>{BLOCK_NAMES[k]}</Text>
+                </Box>
+              </Box>
+              <Box marginLeft={ABOUT_INDENT}>
+                <Text dimColor>{blockLines[i] ?? ''}</Text>
+              </Box>
+            </Box>
+          ))}
           <Text> </Text>
           <Text bold>DISPLAY</Text>
           <Text dimColor>Display changes apply at once.</Text>
@@ -798,11 +1061,12 @@ export const register: Register = (on, options) => {
       isPlaying = false
     }
     const totals = await readTotals($)
+    const blocks = await instructionLines($, settings.condense)
     const source = svgPanel(v, { animate: isPlaying, charts: settings.charts })
     const { width, height } = svgSize(source)
     return (
       <Box flexDirection="column">
-        <Svg source={source} width={width} height={height} alt={reportLines(s, totals).join('\n')} isInteractive />
+        <Svg source={source} width={width} height={height} alt={withInstructions(reportLines(s, totals), blocks).join('\n')} isInteractive />
         <Box flexDirection="row">
           <Button key="replay" label="Replay" onPress={() => play($).catch(() => undefined)} />
           <Button key="refresh" label="Refresh estimates" onPress={() => readEngineEstimates($).catch(() => undefined)} />
@@ -840,14 +1104,20 @@ async function showCharts($: EngineInterface): Promise<void> {
 }
 
 /** The settings as text, where no pane can be drawn. */
-function settingsReport(s: DeferToolsSettings, rows: DeferToolsCatalogTool[]): string {
+function settingsReport(s: DeferToolsSettings, rows: DeferToolsCatalogTool[], blocks: string[]): string {
   const lines = ['defer-tools settings', '', 'Tools (hidden = behind ToolSearch; changes apply from the next /clear or new session):']
   for (const t of [...rows].sort((a, b) => b.tokens - a.tokens)) {
     const { isDeferred, isChosen } = placementOf(t.name, s, defaults, t.engineDeferred)
     lines.push(`  ${isDeferred ? 'hidden' : 'loaded'}  ${t.name}: ${full(t.tokens)} (${sourceTag(t.source)})${isChosen ? ', your choice' : ''}`)
     lines.push(`          ${t.about}`)
   }
+  lines.push('', 'Instructions (shortening applies from the next new session, or earlier if the plugin is reloaded):')
+  for (const k of BLOCKS) lines.push(`  ${s.condense[k] ? 'shorten' : 'whole  '}  ${k}`)
+  lines.push(...blocks.map(l => `          ${l}`))
   lines.push('', `Charts, in order: ${s.charts.join(', ') || 'none'}`, `Animation: ${s.animate ? 'on' : 'off'}`, `Status line: ${s.statusLine}`)
-  lines.push('', `Change one with /${SETTINGS_COMMAND} keep <tool>, defer <tool>, charts <list>, animate on|off or status full|number|off.`)
+  lines.push(
+    '',
+    `Change one with /${SETTINGS_COMMAND} keep <tool>, defer <tool>, condense computer-use on|off, charts <list>, animate on|off or status full|number|off.`,
+  )
   return lines.join('\n')
 }

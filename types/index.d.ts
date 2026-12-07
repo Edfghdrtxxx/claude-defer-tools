@@ -59,6 +59,9 @@ export type DeferToolsChart = 'hero' | 'firstRequest' | 'perTool' | 'conversatio
 /** `full`: the figure and the ToolSearch counts; `number`: the figure alone; `off`: none. */
 export type DeferToolsStatusMode = 'full' | 'number' | 'off'
 
+/** An instruction block the mod can shorten: `computer-use`, the computer-use server's instructions. */
+export type DeferToolsBlock = 'computer-use'
+
 /** The person's choices, as the settings file holds them. */
 export type DeferToolsSettings = {
   /** Only the tools the person chose; any other follows the default list. */
@@ -67,6 +70,44 @@ export type DeferToolsSettings = {
   charts: DeferToolsChart[]
   animate: boolean
   statusLine: DeferToolsStatusMode
+  /** Which instruction blocks to shorten. */
+  condense: Record<DeferToolsBlock, boolean>
+}
+
+/** What a hook saw of one instruction block in this session. */
+export type DeferToolsBlockState = {
+  /** True once a hook saw the block. */
+  seen: boolean
+  /** Characters of the block as the app wrote it. */
+  original: number
+  /** Characters of what the model reads instead; null when the block was sent whole. */
+  shortened: number | null
+  /**
+   * Why it was sent whole: the option was off, the full-text tool was missing, the short version was
+   * not shorter, or the app sent a copy that differs from the conversation's first copy.
+   */
+  whole?: 'off' | 'no-tool' | 'not-shorter' | 'changed'
+  /**
+   * True once the main conversation read the full text through the tool while it held the short version;
+   * cleared by /clear, a resume and compaction.
+   */
+  loaded?: boolean
+}
+
+/** The shortened blocks and their full text, for the full-text tool and the settings. */
+export type DeferToolsInstructions = {
+  /** The full-text tool's name when it is in this session's tools; null otherwise. */
+  tool: string | null
+  /** Which blocks to shorten, as the settings said when the session started. */
+  isOn: Record<DeferToolsBlock, boolean>
+  blocks: Record<DeferToolsBlock, DeferToolsBlockState>
+  /** The newest copy of each block a hook saw, as the hook saw it. */
+  texts: Partial<Record<DeferToolsBlock, string>>
+  /**
+   * The first copy of each block a hook saw in this conversation: a later copy that differs from it is
+   * sent whole. Cleared at /clear, resume and a summary of the conversation.
+   */
+  firsts: Partial<Record<DeferToolsBlock, string>>
 }
 
 /** Every tool this session offers, for the tool picker. */
@@ -79,6 +120,8 @@ export type DeferToolsCatalogTool = {
   engineDeferred: boolean
   /** Where it is in this conversation: a change waits for /clear or a new session. */
   appliedDeferred: boolean
+  /** Hidden by default because it is an MCP tool the app or claude.ai put in front (the app-tools rule). */
+  byRule: boolean
   /** What the tool is for, in one plain line (hooks/about.ts). */
   about: string
 }
@@ -99,6 +142,7 @@ declare module 'claude-code' {
       focusedTool: string
       /** Whether the terminal's per-tool chart shows a line on what each tool does. */
       explain: boolean
+      instructions: Shaped<DeferToolsInstructions>
     }
   }
 }
